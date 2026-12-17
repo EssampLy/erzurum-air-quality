@@ -1,34 +1,47 @@
-# Erzurum Hava Kalitesi Tahmini
+# İstanbul - Aksaray Saatlik Hava Kalitesi Tahmini
 
-Python, Streamlit ve hosted PostgreSQL kullanan uygulama; CSV verisini
-veritabanına aktarır, SVR, Random Forest Regressor ve LSTM modellerini eğitir,
-Kasım 2026 tahminlerini gerçek değerlerle karşılaştırır ve sonuçları PostgreSQL'e
+Python, Streamlit ve hosted PostgreSQL kullanan uygulama; istasyon Excel
+dosyasından saatlik ölçümleri yükler, SVR, Random Forest Regressor ve LSTM
+modellerini eğitir, Kasım 2026 saatlik tahminlerini gerçeklerle karşılaştırır
+ve tahmin çalışması, saatlik sonuçlar ile kirletici bazlı metrikleri PostgreSQL'e
 kaydeder.
 
-## Veri kapsamı
+## Veri ve değerlendirme aralıkları
 
-Arşivdeki `data\erzurum-air-quality.csv`, 4.326 günlük kayıt ve şu sütunları
-içerir: `date`, `pm25`, `pm10`, `o3`, `no2`, `so2`, `co`. Dosyada meteoroloji
-değişkenleri veya saatlik ölçümler yoktur. Bu nedenle uygulama saatlik ya da
-gerçek anlamda 24 saat çözünürlüklü tahmin değil, altı kirletici için günlük
-tahmin yapar. Veritabanına yalnızca **2024-01-01–2026-11-30** tarih aralığındaki
-945 kaynak satırı alınır. Eğitim penceresi **2024-01-01–2026-10-31** (iki uç
-tarih dahil), test penceresi ise **2026-11-01–2026-11-30** tarihlerini kapsar.
-Kasım için altı hedefin tümünde 30 günlük gerçek değer bulunur. Eğitim
-penceresindeki eksik gün/değerler yalnızca eğitim verisi içinden doldurulur;
-Kasım gerçekleri model eğitiminde kullanılmaz.
+Uygulamanın kaynağı `data\istanbul-aksaray-hourly.xlsx` dosyasıdır. İlk satır
+istasyon başlığını, ikinci satır `Tarih` ve kirletici sütunlarını içerir.
+İçe aktarıcı Excel'in Türkçe sayı biçimini (binlik nokta, ondalık virgül) ve
+`-` eksik değerlerini tanır. Saat damgaları istasyon dosyasındaki yerel saatler
+olarak, saat dilimi eklenmeden saklanır. Altı hedefin birimi kaynakta
+µg/m³'tür: PM10, PM2.5, SO₂, CO, NO₂ ve O₃. NO ve NOX kaynakta bulunsa da
+mevcut model hedefleriyle uyumlu tutulması için tahmin edilmez.
 
-## Öğretmen için Windows kurulumu
+- **Eğitim:** `[2024-01-01 00:00, 2026-11-01 00:00)` — 1 Ocak 2024 ile
+  31 Ekim 2026 dâhil.
+- **Test:** `[2026-11-01 00:00, 2026-12-01 00:00)` — Kasım 2026'nın 720 saati.
+- Kaynakta 24.833 eğitim saati ve 720 Kasım saati vardır. Eğitim aralığının
+  00:00–06:00 saatleri kaynakta yoktur; eğitim serisi bu yedi başlangıç saatini
+  yalnızca eğitim dönemindeki ölçümlerle doldurur. Kasım ayındaki 720 zaman
+  damgasının tamamı mevcuttur; ancak `-` değerleri nedeniyle gerçek gözlem
+  sayıları kirleticiye göre değişir: PM2.5 572, PM10 654, O₃ 649, NO₂ 649,
+  SO₂ 621 ve CO 649 saat. Eğitimde eksik hedef ölçümleri de yalnızca eğitim
+  serisi içinde doldurulur. Arayüz hem boş saatleri hem kirletici bazında eksik
+  ölçüm ve metrik örnek adetlerini gösterir.
+- Aralık 2026 gözlemleri tohumlama aralığına veya modele alınmaz. Kasım gerçek
+  değerleri yalnız tahmin üretildikten sonra karşılaştırma ve metrikler için
+  kullanılır; hiçbir eğitim özelliğine girmez.
 
-### 1. Arşivi çıkarın
+Modeller son 24 saati ve saat/takvim özelliklerini kullanarak bir sonraki saati
+tahmin eder; Kasım boyunca tahminler yinelemeli biçimde üretilir. Büyük saatlik
+eğitim kümesinde SVR seçimi doğrusal `LinearSVR` uygulamasını kullanır. MAE,
+RMSE ve R² her kirletici için Kasım tahminleri ile aynı saatlerdeki gerçek
+ölçümler üzerinde hesaplanır. MAE ve RMSE birimleri µg/m³, R² birimsizdir;
+karşılaştırılan örnek sayısı mevcut eşleşen saat adedidir. Kaynak gaz ölçümlerinin
+birimleri mevcut AQI dönüşümleriyle uyuşmadığından yeni HKİ/AQI hesaplanmaz.
 
-ZIP dosyasını Windows Gezgini ile bir klasöre çıkarın. Örneğin:
-`C:\Projects\Erzurum-Hava-Kalitesi`.
+## Windows kurulumu
 
-### 2. Python ortamını hazırlayın
-
-Python 3.11 önerilir. Proje klasöründe PowerShell açın ve sanal ortamı oluşturup
-bağımlılıkları yükleyin:
+Python 3.11 önerilir. Proje klasöründe PowerShell açın:
 
 ```powershell
 py -3.11 -m venv .venv
@@ -36,153 +49,73 @@ py -3.11 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
-Windows'ta `py` başlatıcısı yoksa `py -3.11` yerine kurulu Python 3.11'in
-`python` komutunu kullanın.
+`py` başlatıcısı yoksa kurulu Python 3.11'in `python` komutunu kullanın.
 
-### 3. Hosted PostgreSQL bağlantısını ayarlayın
+## PostgreSQL ve ilk veri aktarımı
 
 Neon, Supabase veya başka bir hosted PostgreSQL sağlayıcısında bir veritabanı
-oluşturun ve sağlayıcının bağlantı URL'sini alın. Proje klasöründe örnek ayar
-dosyasını kopyalayın:
+oluşturun. Bağlantı URL'sini `.env` dosyasına veya dağıtım ortamındaki
+`DATABASE_URL` secret'ına yerleştirin:
 
 ```powershell
 Copy-Item .env.example .env
 notepad .env
 ```
 
-`.env` içindeki örnek `DATABASE_URL` değerini sağlayıcının gerçek bağlantı
-bilgisiyle değiştirin. Biçim örneği:
+Biçim örneği:
 
 ```text
 DATABASE_URL=postgresql+psycopg://KULLANICI:SIFRE@SUNUCU:5432/VERITABANI?sslmode=require
 ```
 
-Sağlayıcının verdiği URL'yi kullanın; özel karakter içeren kullanıcı adı/şifre
-URL-encoded olmalıdır. Gerçek `.env` ve bağlantı bilgileri ZIP'e dahil edilmez.
-`.env.example` yalnızca yer tutucu şablondur. Aynı hosted veritabanını
-kullanacaksanız bağlantı bilgisini ZIP'ten ayrı, güvenli bir kanaldan paylaşın.
-Alternatif olarak öğretmen kendi veritabanını açıp kendi `DATABASE_URL` değerini
-kullanabilir. Uygulama yerel SQLite veya başka bir yerel veritabanına düşmez.
+Gerçek `.env`, veritabanı parolaları ve Streamlit secrets depoya eklenmemelidir.
+Uygulama yalnız PostgreSQL kabul eder; yerel veritabanına düşmez.
 
-### 4. Tabloları oluşturup CSV'yi yükleyin
-
-`.env` dosyasındaki bağlantı hazırken proje klasöründe:
+Kaynak Excel'i doğrulayıp yalnız eğitim ve Kasım test aralığını PostgreSQL'e
+yükleyin:
 
 ```powershell
 .\.venv\Scripts\python.exe -m air_quality.bootstrap
 ```
 
-Komut tabloları oluşturur ve arşivdeki CSV'yi tarihe göre PostgreSQL'e ekler.
-Komut önce CSV'yi aralık, eğitim verisi ve Kasım gerçekleri bakımından doğrular;
-sonra tek bir transaction içinde yalnızca `air_quality_observations` tablosunda
-2024-01-01'den eski veya 2026-11-30'dan yeni kayıtları siler ve aralık içi CSV
-satırlarını tarihe göre upsert eder. Kaydedilen tarih kümesi kaynakla eşleşmezse
-transaction geri alınır; kısmi temizlik/yükleme bırakılmaz. Tekrar çalıştırılması
-güvenlidir. Başka tablolar, tahmin geçmişi ve çalışma kayıtları silinmez. CSV'yi
-Streamlit arayüzünden yüklemek gerekmez; uygulama her yeni başlangıçta aynı
-doğrulanmış bootstrap işlemini yapar.
+Aktarım, saatlik kaynak tablosunu tek transaction içinde temizler/upsert eder
+ve saklanan zaman damgalarını doğrular. Bu işlem mevcut günlük tabloları veya
+eski tahmin geçmişini silmez. `streamlit_app.py` ilk açılışta aynı güvenli
+şemayı ve kaynak aktarımını yapar.
 
-### 5. Uygulamayı başlatın
+## Uygulamayı çalıştırma ve kayıtlar
 
 ```powershell
 .\.venv\Scripts\python.exe -m streamlit run streamlit_app.py
 ```
 
-Tarayıcıda açılan sayfa veritabanındaki kayıt aralığını, model metriklerini ve
-Kasım tahminleri ile gerçek değerleri gösterir. İlk çalışmada modeller eğitilir
-ve tahminler PostgreSQL'e kaydedilir. Daha sonra **Modelleri yeniden eğit ve
-tahminleri kaydet** düğmesiyle yeni bir çalışma başlatabilirsiniz.
+İlk açılışta geçerli ve tamamlanmış bir çalışma yoksa modeller eğitilir,
+tahminler ve metrikler PostgreSQL'e atomik olarak kaydedilir. Sonraki açılışlar
+aynı veri kümesi ve yöntem sürümüne ait tam çalışmayı veritabanından okur.
+**Modelleri yeniden eğit ve Kasım tahminlerini kaydet** yeni bir geçmiş kaydı
+oluşturur. Tahminler saatlik grafikte, modellerin MAE/RMSE/R² değerleri ise
+kirletici başına karşılaştırma tablosunda gösterilir.
 
-## Kayıtlar ve karşılaştırma
+Yeni saatlik tablolar:
 
-- `air_quality_observations`: CSV'den alınan günlük kaynak kayıtları.
-- `forecast_runs`: eğitim/test tarih aralıkları ve çalıştırma zaman damgaları.
-- `forecasts`: model, kirletici ve gün bazında tahmin ile gerçek değer.
-- `model_metrics`: hedef/model başına MAE, RMSE, R² ve karşılaştırılan gün sayısı.
-- `aqi_daily_forecasts`: model/gün bazında genel HKİ, kategori, baskın kirletici,
-  alt indeksler ve gerçek değerlerle karşılaştırma.
-- `aqi_model_metrics`: model başına HKİ MAE, RMSE, R² ve kategori uyumu.
-- `aqi_run_metadata`: her çalışmanın HKİ hesaplama sürümü ve birim temelini
-  kaydeder; birim/hesaplama değişikliklerinde eski çalışma güncel sayılmaz.
+- `air_quality_hourly_observations`: zaman damgası ve altı kaynak kirleticisi.
+- `hourly_forecast_runs`: eğitim/test aralıkları, çalışma zamanı, kaynak
+  parmak izi ve yöntem sürümü.
+- `hourly_forecasts`: çalışma, saat, model ve kirletici başına tahmin ve
+  karşılaştırılan gerçek değer.
+- `hourly_model_metrics`: çalışma, model ve kirletici başına MAE, RMSE, R² ve
+  eşleşen saat sayısı.
 
-Streamlit tablosunda her kirletici için en düşük MAE'li model ayrıca işaretlenir;
-ayrıca genel HKİ için her modelin MAE ve RMSE değerlerini aynı puan ölçeğinde
-gösteren dikey, gruplanmış sütun grafiği sunulur. Modeller MAE'ye göre sıralanır;
-MAE ve RMSE'de düşük değer daha iyidir. Günlük tahmin/gerçek HKİ grafiği ve
-seçilen günün model-kategori tablosu da gösterilir. Sonuçlar yalnızca Kasım
-2026'daki tek bir test dönemi için geçerlidir; düşük veya negatif R² değerleri
-model uyumunun sınırlı olduğunu gösterir.
+## Testler
 
-### HKİ/AQI varsayımları ve sınırlamalar
-
-CSV başlıkları birimleri belirtmiyor; kullanıcı birimleri şu şekilde doğruladı:
-PM2.5/PM10 **µg/m³**, O₃/SO₂/NO₂ **ppb**, CO **ppm**. Hesaplamada PM değerleri
-doğrudan kullanılır; O₃ ppb'den ppm'e çevrilir (1000'e bölünür), NO₂ ve SO₂
-ppb değerleri ile CO ppm değeri EPA kırılma noktalarına doğrudan uyar. Gazlar
-için sıcaklık/basınç varsayımı veya kütle-birim dönüşümü yapılmaz.
-
-Arayüzdeki HKİ, resmî EPA AQI, doğrulanmış sağlık yönlendirmesi veya mevzuata
-uygun ölçüm değil; **EPA kırılma noktalarına dayalı gösterim amaçlı tahmindir**.
-Veriler günlük ortalamadır; EPA'nın kirleticiye özel pencerelerini (ör. PM için
-24 saat, ozon için 8 saat) ve gerekli saatlik gözlemleri doğrulamaya yetmez.
-Sonuçları resmî hava kalitesi değeri olarak kullanmayın.
-
-Hesaplama ABD AQI kırılma noktaları ve kategori ölçeğine dayanır:
-[AirNow AQI temelleri](https://www.airnow.gov/aqi/aqi-basics/),
-[kirleticiye göre zaman pencereleri](https://www.airnow.gov/aqi/aqi-basics/using-air-quality-index/)
-ve [günlük AQI teknik belgesi](https://www.airnow.gov/publications/air-quality-index/technical-assistance-document-for-reporting-the-daily-aqi/).
-Şema kurulumu mevcut kayıt tablolarını korur; yeni HKİ tablolarını `create_all`
-ile ekler ve mevcut çalıştırmalar altı kirletici/HKİ kayıtlarını içermiyorsa
-veya eğitim tarihleri yeni pencereyle eşleşmiyorsa yeni bir değerlendirme
-çalıştırması oluşturur. HKİ hesaplama sürümü/birim temeli de doğrulanır; eski
-birim varsayımıyla yapılmış çalışmalar yeniden kullanılmaz. Eski çalışma/audit
-geçmişi korunur; daraltılmış aralık temizliği yalnızca ham gözlem tablosuna
-uygulanır.
-
-## Testleri çalıştırma
-
-Hosted PostgreSQL bağlantısı olmadan, proje klasöründe:
+Hosted PostgreSQL gerektirmeyen testleri çalıştırın:
 
 ```powershell
 .\.venv\Scripts\python.exe -m pytest -q
 ```
 
-Testler model/evaluasyon akışı için sentetik veri kullanır ve canlı veritabanı
-gerektirmez.
+## Dağıtım
 
-## Güvenlik ve dağıtım notları
-
-Proje ZIP'i uygulama kodunu, testleri, bağımlılık listesini, bu README'yi,
-`.env.example` şablonunu ve istenen CSV veri varlığını içerir. Gerçek `.env`,
-veritabanı kimlik bilgileri, sanal ortamlar, önbellekler ve geçici dosyalar
-paketlenmez. Veritabanını ve erişim bilgilerini proje sahibi hosted PostgreSQL
-sağlayıcısında oluşturup yönetmelidir; bu arşiv üçüncü taraf hesap veya
-veritabanı oluşturmaz.
-
-### Streamlit Community Cloud dağıtımı
-
-Kaynak kodu `https://github.com/EssampLy/erzurum-air-quality` herkese açık
-GitHub deposunda tutulur. Uygulamayı web linki olarak yayımlamak için:
-
-1. [Streamlit Community Cloud](https://share.streamlit.io/) hesabınızla giriş
-   yapın ve **Create app** seçin.
-2. Depo olarak `EssampLy/erzurum-air-quality`, branch olarak `main`, ana dosya
-   yolu olarak `streamlit_app.py` seçin.
-3. Gelişmiş ayarlardaki **Secrets** alanına, kendi hosted PostgreSQL
-   sağlayıcınızın bağlantısını şu TOML biçiminde ekleyin:
-
-   ```toml
-   DATABASE_URL = "postgresql+psycopg://KULLANICI:SIFRE@SUNUCU:5432/VERITABANI?sslmode=require"
-   ```
-
-   Gerçek bağlantı bilgisini GitHub deposuna, PowerPoint'e veya kaynak koda
-   yazmayın. Streamlit Cloud Secrets, `DATABASE_URL` değerini uygulamaya
-   güvenli biçimde sağlar.
-4. **Deploy** seçin. İlk açılışta uygulama tabloları oluşturur, CSV'yi
-   veritabanına yükler ve modelleri çalıştırır. Deploy tamamlanınca Cloud'un
-   verdiği gerçek uygulama URL'sini kopyalayıp PowerPoint metnine hyperlink
-   olarak ekleyin; bu URL deploy edilmeden önce belirlenemez.
-
-Streamlit Community Cloud hesabında ilk dağıtımın onaylanması ve Secrets
-değerinin girilmesi hesap sahibi tarafından yapılmalıdır. Bu adımlar
-tamamlanmadan herkese açık uygulama URL'si oluşmaz.
+Streamlit Community Cloud'da `streamlit_app.py` giriş dosyasını seçin ve hosted
+PostgreSQL bağlantısını uygulamanın **Secrets** alanında `DATABASE_URL` olarak
+tanımlayın. Gizli bağlantı bilgisini GitHub'a veya kaynak dosyalara yazmayın.

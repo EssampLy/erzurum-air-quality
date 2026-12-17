@@ -25,6 +25,12 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 
 from air_quality.data import SEED_END, SEED_START, prepare_seed_observations
+from air_quality.hourly_data import (
+    POLLUTANTS as HOURLY_POLLUTANTS,
+    SEED_END as HOURLY_SEED_END,
+    SEED_START as HOURLY_SEED_START,
+    prepare_seed_observations as prepare_hourly_seed_observations,
+)
 
 
 class Base(DeclarativeBase):
@@ -128,6 +134,76 @@ class AQIRunMetadata(Base):
     unit_basis_note: Mapped[str] = mapped_column(Text, nullable=False)
 
 
+class HourlyObservation(Base):
+    __tablename__ = "air_quality_hourly_observations"
+
+    timestamp: Mapped[datetime] = mapped_column(
+        DateTime(timezone=False), primary_key=True
+    )
+    pm25: Mapped[float | None] = mapped_column(Float)
+    pm10: Mapped[float | None] = mapped_column(Float)
+    o3: Mapped[float | None] = mapped_column(Float)
+    no2: Mapped[float | None] = mapped_column(Float)
+    so2: Mapped[float | None] = mapped_column(Float)
+    co: Mapped[float | None] = mapped_column(Float)
+    imported_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class HourlyForecastRun(Base):
+    __tablename__ = "hourly_forecast_runs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    training_start: Mapped[datetime] = mapped_column(
+        DateTime(timezone=False), nullable=False
+    )
+    training_end: Mapped[datetime] = mapped_column(
+        DateTime(timezone=False), nullable=False
+    )
+    test_start: Mapped[datetime] = mapped_column(
+        DateTime(timezone=False), nullable=False
+    )
+    test_end: Mapped[datetime] = mapped_column(
+        DateTime(timezone=False), nullable=False
+    )
+    observation_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    dataset_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    method_version: Mapped[str] = mapped_column(String(80), nullable=False)
+
+
+class HourlyForecast(Base):
+    __tablename__ = "hourly_forecasts"
+
+    run_id: Mapped[int] = mapped_column(
+        ForeignKey("hourly_forecast_runs.id", ondelete="CASCADE"), primary_key=True
+    )
+    timestamp: Mapped[datetime] = mapped_column(
+        DateTime(timezone=False), primary_key=True
+    )
+    model_name: Mapped[str] = mapped_column(String(40), primary_key=True)
+    target: Mapped[str] = mapped_column(String(20), primary_key=True)
+    prediction: Mapped[float] = mapped_column(Float, nullable=False)
+    actual: Mapped[float | None] = mapped_column(Float)
+
+
+class HourlyModelMetric(Base):
+    __tablename__ = "hourly_model_metrics"
+
+    run_id: Mapped[int] = mapped_column(
+        ForeignKey("hourly_forecast_runs.id", ondelete="CASCADE"), primary_key=True
+    )
+    model_name: Mapped[str] = mapped_column(String(40), primary_key=True)
+    target: Mapped[str] = mapped_column(String(20), primary_key=True)
+    mae: Mapped[float] = mapped_column(Float, nullable=False)
+    rmse: Mapped[float] = mapped_column(Float, nullable=False)
+    r2: Mapped[float] = mapped_column(Float, nullable=False)
+    sample_count: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
 def make_engine(database_url: str | None = None) -> Engine:
     load_dotenv()
     url = (database_url or os.environ.get("DATABASE_URL", "")).strip()
@@ -198,6 +274,113 @@ def seed_observations(engine: Engine, frame: pd.DataFrame) -> int:
                 "Observation seed verification failed; database changes were rolled back."
             )
     return len(filtered)
+
+
+def hourly_observation_cleanup_statement():
+    return delete(HourlyObservation).where(
+        or_(
+            HourlyObservation.timestamp < HOURLY_SEED_START,
+            HourlyObservation.timestamp >= HOURLY_SEED_END,
+        )
+    )
+
+
+def hourly_observation_upsert_statement(frame: pd.DataFrame):
+    rows = [
+        {
+            key: (None if pd.isna(value) else value)
+            for key, value in row.items()
+        }
+        for row in frame.to_dict(orient="records")
+    ]
+    if not rows:
+        return None
+    statement = insert(HourlyObservation).values(rows)
+    return statement.on_conflict_do_update(
+        index_elements=[HourlyObservation.timestamp],
+        set_={
+            target: getattr(statement.excluded, target)
+            for target in HOURLY_POLLUTANTS
+        },
+    )
+
+
+def seed_hourly_observations(engine: Engine, frame: pd.DataFrame) -> int:
+    """Atomically refresh only the validated training and November source hours."""
+    filtered = prepare_hourly_seed_observations(frame)
+    statement = hourly_observation_upsert_statement(filtered)
+    if statement is None:
+        return 0
+    with engine.begin() as connection:
+        connection.execute(hourly_observation_cleanup_statement())
+        connection.execute(statement)
+        stored_timestamps = connection.execute(
+            select(HourlyObservation.timestamp).order_by(HourlyObservation.timestamp)
+        ).scalars().all()
+        expected_timestamps = filtered["timestamp"].tolist()
+        if stored_timestamps != expected_timestamps:
+            raise RuntimeError(
+                "Hourly observation seed verification failed; database changes "
+                "were rolled back."
+            )
+    return len(filtered)
+
+
+def read_hourly_observations(engine: Engine) -> pd.DataFrame:
+    with Session(engine) as session:
+        rows = session.scalars(
+            select(HourlyObservation).order_by(HourlyObservation.timestamp)
+        )
+        return pd.DataFrame(
+            [
+                {
+                    "timestamp": row.timestamp,
+                    **{target: getattr(row, target) for target in HOURLY_POLLUTANTS},
+                }
+                for row in rows
+            ],
+            columns=["timestamp", *HOURLY_POLLUTANTS],
+        )
+
+
+def persist_hourly_evaluation(
+    engine: Engine,
+    evaluation,
+    dataset_fingerprint: str,
+    observation_count: int,
+) -> int:
+    """Persist one complete forecast run and its metrics atomically."""
+    from air_quality.hourly_data import TEST_END, TEST_START, TRAIN_END, TRAIN_START
+    from air_quality.hourly_pipeline import FORECAST_METHOD_VERSION
+
+    with Session(engine) as session:
+        with session.begin():
+            run = HourlyForecastRun(
+                training_start=TRAIN_START,
+                training_end=TRAIN_END,
+                test_start=TEST_START,
+                test_end=TEST_END,
+                observation_count=observation_count,
+                dataset_fingerprint=dataset_fingerprint,
+                method_version=FORECAST_METHOD_VERSION,
+            )
+            session.add(run)
+            session.flush()
+            forecasts = [
+                {
+                    key: (None if pd.isna(value) else value)
+                    for key, value in row.items()
+                }
+                for row in evaluation.forecasts.to_dict(orient="records")
+            ]
+            metrics = evaluation.metrics.to_dict(orient="records")
+            session.add_all(
+                [HourlyForecast(run_id=run.id, **row) for row in forecasts]
+            )
+            session.add_all(
+                [HourlyModelMetric(run_id=run.id, **row) for row in metrics]
+            )
+        return run.id
 
 
 def observations_exist(engine: Engine) -> bool:
